@@ -4,7 +4,6 @@ import difflib
 import re
 from typing import TYPE_CHECKING, Any
 
-import aiohttp
 import discord
 
 from ...core.bluerobot.utils import context, is_managed_role, normalize
@@ -100,7 +99,7 @@ def emoji_name_for(team_name: str, application_id: int) -> str:
 
     Names are accent-folded so a team named Café gets Cafe rather than Caf_.
     A name with no ASCII left falls back to the application id, so the name
-    is never empty, and the fallback matches on a retry.
+    is never empty.
     """
     name = EMOJI_NAME_PATTERN.sub("_", normalize(team_name))[:32]
     return name if len(name) >= 2 else f"team_{application_id}"
@@ -235,15 +234,7 @@ class TeamService(Service):
         return self.application.from_record(record)
 
     async def approve_application(self, application: ApplicationRow, approver_id: int) -> tuple[TeamRow, ApplicationRow] | None:
-        """Approve *application*: ensure its Discord role and emoji, then bring the team into existence.
-
-        The role is required, so a failure to create it aborts the approval.
-        The emoji is best-effort - no logo, or an expired upload, means no
-        emoji.  ``None`` means a concurrent decision won.  A role or emoji
-        reused from a crashed attempt stays for the retry, while objects this
-        attempt created are deleted again on failure.  The updated application
-        comes back with the approver recorded on it, for the follow-ups.
-        """
+        """Approve *application*: ensure its Discord role and emoji, then bring the team into existence."""
         if application.status != "pending":
             raise TeamError("That application is no longer pending.")
 
@@ -252,52 +243,33 @@ class TeamService(Service):
         if guild is None:
             raise TeamError("The league guild isn't available right now - try again later.")
 
-        # Reused by name: team names are claim-locked, so a same-named role is
-        # this approval's own leftover from a crashed attempt, never a stranger's.
-        role = discord.utils.get(guild.roles, name=application.name)
-
-        if role is not None:
-            role_is_new = False
-        else:
-            role = await guild.create_role(name=application.name, color=discord.Color(application.color))
-            role_is_new = True
-
+        role = await guild.create_role(name=application.name, color=discord.Color(application.color))
         emoji: discord.Emoji | None = None
-        emoji_is_new = False
 
         try:
             logo_url = await self.fetch_logo_from_message(application) or application.logo_url
 
             if logo_url is not None:
-                # Emoji names are unique per guild, so a same-named one is a
-                # crashed attempt's leftover.  Creation is best-effort: a dead
-                # URL means no emoji and no error.
                 emoji_name = emoji_name_for(application.name, application.id)
-                existing = discord.utils.get(guild.emojis, name=emoji_name)
 
-                if existing is not None:
-                    emoji = existing
-                else:
-                    async with context(
-                        "creating emoji",
-                        suppress=(aiohttp.ClientError, discord.HTTPException),
-                        team=application.name,
-                        emoji=emoji_name,
-                    ):
-                        async with self.bot.session.get(logo_url) as response:
-                            response.raise_for_status()
-                            image = await response.read()
+                async with context(
+                    "while creating the team emoji",
+                    team=application.name,
+                    emoji=emoji_name,
+                ):
+                    async with self.bot.session.get(logo_url) as response:
+                        response.raise_for_status()
+                        image = await response.read()
 
-                        emoji = await guild.create_custom_emoji(name=emoji_name, image=image)
-                        emoji_is_new = True
+                    emoji = await guild.create_custom_emoji(name=emoji_name, image=image)
 
             decided = await self.approve_write(application, role, emoji, logo_url, approver_id)
         except Exception:
-            await self.cleanup_created(role, role_is_new, emoji, emoji_is_new)
+            await self.cleanup_created(role, emoji)
             raise
 
         if decided is None:
-            await self.cleanup_created(role, role_is_new, emoji, emoji_is_new)
+            await self.cleanup_created(role, emoji)
 
         return decided
 
@@ -355,8 +327,6 @@ class TeamService(Service):
                 return None
 
             decided = conn.get_repository(ApplicationRow).from_record(record)
-            # The UPDATE above produced record, so only a codec bug gets here.
-            assert decided is not None
 
             create_team = conn.get_repository(CreateTeam)
             create_ownership = conn.get_repository(CreateOwnership)
@@ -387,30 +357,19 @@ class TeamService(Service):
     async def cleanup_created(
         self,
         role: discord.Role,
-        role_is_new: bool,
         emoji: discord.Emoji | None,
-        emoji_is_new: bool,
     ) -> None:
         """Take back down what this approval attempt created, never raising.
 
-        A role or emoji reused from a crashed attempt predates this call and
-        stays for the retry to reuse again.  An object a concurrent winning
-        approval adopted is also kept: the winning team's row references it,
-        so deleting it would leave that team without its role or emoji.
+        Nothing is reused, so the role and emoji are always this attempt's
+        own and always safe to delete.
         """
-        if emoji_is_new and emoji is not None:
-            if await self.bot.database.fetchval("SELECT 1 FROM teams WHERE emoji_snowflake = $1", emoji.id) is None:
-                async with context("deleting emoji", suppress=(discord.HTTPException,), emoji=emoji.id):
-                    await emoji.delete()
-            else:
-                logger.warning("Emoji %d is referenced by a team, keeping it", emoji.id)
+        if emoji is not None:
+            async with context("deleting emoji", suppress=(discord.HTTPException,), emoji=emoji.id):
+                await emoji.delete()
 
-        if role_is_new:
-            if await self.bot.database.fetchval("SELECT 1 FROM teams WHERE role_snowflake = $1", role.id) is None:
-                async with context("deleting role", suppress=(discord.HTTPException,), role=role.id):
-                    await role.delete()
-            else:
-                logger.warning("Role %d is referenced by a team, keeping it", role.id)
+        async with context("deleting role", suppress=(discord.HTTPException,), role=role.id):
+            await role.delete()
 
     async def role_for(self, team: TeamRow) -> discord.Role | None:
         """The team's Discord role, or ``None`` - one deleted by hand or owned by Discord is unlinked, not repaired.
