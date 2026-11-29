@@ -43,7 +43,7 @@ def retry_after(headers: Mapping[str, str]) -> float | None:
 
         try:
             reset_at = parsedate_to_datetime(raw)
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             pass
         else:
             return max(0.0, (reset_at - datetime.datetime.now(datetime.UTC)).total_seconds())

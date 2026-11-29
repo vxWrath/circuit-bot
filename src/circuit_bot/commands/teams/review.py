@@ -426,7 +426,7 @@ class TeamReview(commands.Cog):
             )
             return
 
-        async with context("fetching request message", application=application.id):
+        async with context("while fetching the team request", application=application.id):
             message = await channel.fetch_message(application.request_message_snowflake)
 
         if decision == "Approved":
@@ -454,7 +454,7 @@ class TeamReview(commands.Cog):
             decision_line=f"-# {prefix} {line}",
         )
 
-        async with context("updating request card", application=application.id):
+        async with context("while updating the team request", application=application.id):
             await message.edit(view=layout)
 
     # -- commands ------------------------------------------------------------

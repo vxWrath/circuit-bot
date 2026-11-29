@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING
 import discord
 from discord import utils
 
+from ...core import context
 from ...core.logging import get_logger
 from ...core.roblox import RobloxUser
 
@@ -81,10 +82,8 @@ async def send_log(bot: "CircuitBot", guild: discord.Guild, embed: discord.Embed
         logger.warning("Roblox link log channel %d is not a text channel", channel_id)
         return
 
-    try:
+    async with context("sending the Roblox link log", suppress=(discord.HTTPException,)):
         await channel.send(embed=embed)
-    except discord.HTTPException as e:
-        logger.warning("Could not send Roblox link log: %s", e)
 
 
 def build_embed(

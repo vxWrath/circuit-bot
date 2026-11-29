@@ -95,7 +95,7 @@ class InteractionOptions(Model):
     def from_custom_id(cls, custom_id: str) -> Self:
         try:
             value = int(custom_id, 16)
-        except ValueError, TypeError:
+        except (ValueError, TypeError):
             return cls()
 
         defer = DeferOptions(

@@ -67,15 +67,19 @@ HTTP_CODE_REPLIES = {
 class DiscordErrorFormatter(ErrorFormatter):
     """The reply for a Discord call that failed inside a command.
 
-    Owning the whole ``HTTPException`` family here means a command never
-    wraps a send or fetch in a try/except just to say this.  It is reported
-    too, since a ``Forbidden`` usually means the bot lost a permission the
-    operator must restore.
+    Owning the whole ``HTTPException`` family plus ``RateLimited`` here means
+    a command never wraps a send or fetch in a try/except just to say this.
+    It is reported too, since a ``Forbidden`` usually means the bot lost a
+    permission the operator must restore.
     """
 
     report = True
 
     def format(self, _: Interaction, error: Exception) -> str | None:
+        # RateLimited isn't an HTTPException, so the code table never sees it.
+        if isinstance(error, discord.RateLimited):
+            return format_fail("Discord is rate limiting the bot right now. Try again in a moment.")
+
         if not isinstance(error, discord.HTTPException):
             return None
 
@@ -130,7 +134,12 @@ def with_notes(message: str, error: Exception) -> str:
     if not notes:
         return message
 
-    return f"{message}\n-# {'; '.join(notes)}"
+    # Keep the "(key=value)" tail context appends out of replies; operators
+    # still see it in the webhook traceback. shortcut: assumes an action
+    # phrase never contains " (", split in the class when one does.
+    user_notes = "; ".join(note.rsplit(" (", 1)[0] for note in notes)
+
+    return f"{message}\n-# {user_notes}"
 
 
 class ErrorHandler:
