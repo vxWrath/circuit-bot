@@ -1,9 +1,9 @@
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import discord
 
-from ...core import Color
+from ...core import Color, context
 from ...core.logging import get_logger
 from ...core.roblox import RobloxError, RobloxUser
 from ...core.service import Service
@@ -76,22 +76,9 @@ class PlayerService(Service):
         """Add a player, returning the row the database read back."""
         return await self.create_player.insert(CreatePlayer(snowflake=snowflake, roblox_id=roblox_id))
 
-    async def link_roblox(self, player: PlayerRow, roblox_id: int) -> PlayerRow | None:
-        """Attach a Roblox account to *player*, or ``None`` if the row is gone.
-
-        *player* is the row the write is keyed by, so a caller that already read
-        the player passes that read.
-        """
-
-        return await self.player.update(player, roblox_id=roblox_id)
-
-    async def unlink_roblox(self, player: PlayerRow) -> PlayerRow | None:
-        """Drop the Roblox account on *player*, or ``None`` if the row is gone.
-
-        Mirrors :meth:`link_roblox` - *player* is the row the write is keyed by.
-        """
-
-        return await self.player.update(player, roblox_id=None)
+    async def update(self, player: PlayerRow, **changes: Any) -> PlayerRow | None:
+        """Write *changes* on *player*, or ``None`` if the row is gone."""
+        return await self.player.update(player, **changes)
 
     async def roblox_user(self, *, roblox_id: int) -> RobloxUser | None:
         """The Roblox user info of *roblox_id*, or ``None`` when there's no such user."""
@@ -115,41 +102,30 @@ class PlayerService(Service):
             return member
 
         # The member cache keeps only members seen joining, so ask Discord.
-        try:
+        # Only a member who left is a normal answer; a Discord outage or a lost
+        # permission should surface as an error, not read as "not a member".
+        async with context(
+            "while fetching the member",
+            suppress=(discord.NotFound,),
+            member=snowflake,
+        ):
             return await guild.fetch_member(snowflake)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
-            logger.warning("Could not fetch member %d: %s", snowflake, e)
-            return None
-
-    async def set_nickname(self, member: discord.Member, nick: str | None) -> None:
-        """Set *member*'s nickname to *nick*, never raising."""
-        try:
-            await member.edit(nick=nick)
-        except discord.HTTPException as e:
-            logger.warning("Could not set nickname for %d: %s", member.id, e)
 
     async def link_roblox_from_bloxlink(self, member: discord.Member) -> bool:
-        """Resolve *member*'s Bloxlink account and link it, guarded like the force command.
-
-        A member with no Bloxlink account, an account that doesn't exist on
-        Roblox, or one another player already owns is left unlinked.  The
-        member must have a players row - callers ensure it.  Returns whether
-        the member was linked.
-        """
+        """Resolve *member*'s Bloxlink account and link it, or leave an unverifiable member unlinked."""
         roblox_id = await self.bot.bloxlink.resolve_roblox_id(member.guild.id, member.id)
 
         if roblox_id is None:
             logger.debug(f"Could not resolve Roblox ID for {member.id}. Likely not verified through Bloxlink.")
             return False
 
-        # The same guards the force command runs: don't link an account that
-        # doesn't exist, or one another player already owns - the table's unique
-        # constraint would fail the write anyway, this just skips it cleanly.
-        try:
+        rblx = None
+        async with context(
+            "while validating the Roblox account",
+            roblox_id=roblox_id,
+            member=member.id,
+        ):
             rblx = await self.roblox_user(roblox_id=roblox_id)
-        except RobloxError as e:
-            logger.warning("Could not validate Roblox id %d for %d: %s", roblox_id, member.id, e)
-            return False
 
         if rblx is None:
             logger.debug(f"Roblox id {roblox_id} for {member.id} doesn't exist; skipping link.")
@@ -183,6 +159,15 @@ class PlayerService(Service):
         profile = self.profile(member)
         await profile.link_roblox(roblox_id)
         logger.debug(f"Linked {member.id} to Roblox ID {roblox_id}")
+
+        # Bloxlink renames as part of its verify; set the nickname here when
+        # that didn't land, and keep the link whatever Discord says.
+        async with context(
+            "setting nickname after bloxlink verify",
+            suppress=(discord.HTTPException, RobloxError),
+            member=member.id,
+        ):
+            await profile.set_nickname_from_roblox()
 
         hs_url = await profile.roblox.get_headshot()
 
