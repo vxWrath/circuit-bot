@@ -10,7 +10,13 @@ from ...core.exception import CircuitException
 if TYPE_CHECKING:
     from ...core.bluerobot import Interaction
 
-__all__ = ("TeamError", "TeamErrorFormatter", "TeamUniqueViolationFormatter", "TeamWithoutRole")
+__all__ = (
+    "TeamError",
+    "TeamErrorFormatter",
+    "TeamUniqueViolationFormatter",
+    "TeamWithoutRole",
+    "TeamWithoutRoleFormatter",
+)
 
 
 class TeamError(CircuitException):
@@ -25,11 +31,28 @@ class TeamErrorFormatter(ErrorFormatter):
     """The reply for a team rule the service refused.
 
     The failure is the invoker's, not the bot's, so nothing is reported to
-    the error webhook.
+    the error webhook.  ``TeamWithoutRole`` is the operator's problem, so
+    :class:`TeamWithoutRoleFormatter` owns it and reports it.
     """
 
     def format(self, _: "Interaction", error: Exception) -> str | None:
-        if not isinstance(error, TeamError):
+        if not isinstance(error, TeamError) or isinstance(error, TeamWithoutRole):
+            return None
+
+        return format_fail(str(error))
+
+
+class TeamWithoutRoleFormatter(ErrorFormatter):
+    """The reply for a team whose Discord role is gone.
+
+    The reply stays user-facing; the webhook notice tells the operator a
+    role must be restored.
+    """
+
+    report = True
+
+    def format(self, _: "Interaction", error: Exception) -> str | None:
+        if not isinstance(error, TeamWithoutRole):
             return None
 
         return format_fail(str(error))
