@@ -1,5 +1,6 @@
 from datetime import timedelta
 
+import discord
 from discord.ext import commands
 
 from ..core import (
@@ -70,9 +71,25 @@ class Update(commands.Cog):
 
         await profile.link_roblox(roblox_id)
 
-        # The link is written; the rename and the log run detached so a
-        # Discord failure there can't read as a failed link.
-        create_logged_task(profile.set_nickname_from_roblox(), name=f"nickname-{member.id}")
+        # The rename is part of the link: a Discord failure rolls the link
+        # back, so the member never keeps a link they didn't see applied.
+        try:
+            await profile.set_nickname_from_roblox()
+        except discord.HTTPException as e:
+            # The update didn't land, so give the attempts back and undo the
+            # link; the member can retry without waiting out a cooldown.
+            await cooldowns.weekly.refund()
+            await cooldowns.roblox.refund()
+            await cooldowns.bloxlink.refund()
+
+            if previous_roblox_id is None:
+                await profile.unlink_roblox()
+            else:
+                await profile.link_roblox(previous_roblox_id)
+
+            return await interaction.failure(
+                f"{CommonEmojis.FAIL} **I couldn't update your nickname, so I reverted the link.** ({e})"
+            )
 
         headshot = await profile.roblox.get_headshot()
 

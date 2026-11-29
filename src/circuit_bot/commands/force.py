@@ -84,9 +84,16 @@ class Force(commands.Cog):
 
         await profile.unlink_roblox()
 
-        # The unlink is written; the reset and the log run detached so a
-        # Discord failure there can't read as a failed unlink.
-        create_logged_task(profile.reset_nickname(), name=f"nickname-{member.id}")
+        # The reset is part of the unlink: a Discord failure re-links the
+        # account, so the member never keeps a nickname for a removed link.
+        try:
+            await profile.reset_nickname()
+        except discord.HTTPException as e:
+            await profile.link_roblox(previous_roblox_id)
+
+            return await interaction.failure(
+                f"{CommonEmojis.FAIL} **I couldn't reset the nickname, so I reverted the unlink.** ({e})"
+            )
 
         invoker = interaction.require_member()
 
@@ -123,13 +130,15 @@ class Force(commands.Cog):
                 f"{CommonEmojis.FAIL} **{member.mention} isn't verified through Bloxlink.**"
             )
 
-        await self.link_roblox(interaction, member, resolved)
+        await self.link_roblox(interaction, member, resolved, bloxlink_spent=True)
 
     async def link_roblox(
         self,
         interaction: Interaction,
         member: discord.Member,
         roblox_id: int,
+        *,
+        bloxlink_spent: bool = False,
     ):
         """Validate *roblox_id*, guard the unique link, write it for *member*,
         and rename the member to Bloxlink's nickname format.
@@ -164,9 +173,25 @@ class Force(commands.Cog):
 
         await profile.link_roblox(roblox_id)
 
-        # The link is written; the rename and the log run detached so a
-        # Discord failure there can't read as a failed link.
-        create_logged_task(profile.set_nickname_from_roblox(), name=f"nickname-{member.id}")
+        # The rename is part of the link: a Discord failure rolls the link
+        # back, so the member never keeps a link they didn't see applied.
+        try:
+            await profile.set_nickname_from_roblox()
+        except discord.HTTPException as e:
+            # The link rolled back, so give the attempts back too.
+            await cooldowns.roblox.refund()
+
+            if bloxlink_spent:
+                await cooldowns.bloxlink.refund()
+
+            if previous_roblox_id is None:
+                await profile.unlink_roblox()
+            else:
+                await profile.link_roblox(previous_roblox_id)
+
+            return await interaction.failure(
+                f"{CommonEmojis.FAIL} **I couldn't rename {member.mention}, so I reverted the link.** ({e})"
+            )
 
         headshot = await profile.roblox.get_headshot()
         invoker = interaction.require_member()

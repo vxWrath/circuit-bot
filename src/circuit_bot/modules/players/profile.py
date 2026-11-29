@@ -75,9 +75,11 @@ class PlayerProfile(Profile["PlayerService"]):
     async def set_nickname_from_roblox(self) -> None:
         """Set the player's nickname to Bloxlink's format from the linked Roblox account.
 
-        Does nothing when no account is linked, and skips with a warning when
-        the player is no longer in the guild.  Raises ``RecordNotFoundError``
-        when there is no such player.
+        An already-matching nickname is left alone (Bloxlink renames on
+        verify), and a player no longer in the guild is skipped with a
+        warning.  Raises ``RecordNotFoundError`` when there is no such
+        player, and lets a refused rename propagate so the caller can roll
+        its write back.
         """
         rblx = await self.roblox.user()
 
@@ -99,12 +101,17 @@ class PlayerProfile(Profile["PlayerService"]):
             limit = 32 - len(suffix)
             nickname = f"{rblx.display_name[:limit]}{suffix}"
 
-        await self.service.set_nickname(member, nickname)
+        # Bloxlink renames on verify, so a nickname already in that format is done.
+        if member.nick == nickname:
+            return
+
+        await member.edit(nick=nickname)
 
     async def reset_nickname(self) -> None:
         """Reset the player's nickname, undoing :meth:`set_nickname_from_roblox`.
 
-        Skips with a warning when the player is no longer in the guild.
+        Skips with a warning when the player is no longer in the guild, and
+        lets a refused reset propagate so the caller can roll its write back.
         """
         member = await self.member()
 
@@ -112,7 +119,7 @@ class PlayerProfile(Profile["PlayerService"]):
             logger.warning("Could not reset nickname for player %s: not in the guild", self.snowflake)
             return
 
-        await self.service.set_nickname(member, None)
+        await member.edit(nick=None)
 
     async def link_roblox(self, roblox_id: int) -> PlayerRow:
         """Link a Roblox account to this player, or raise ``RecordNotFoundError``.
@@ -131,7 +138,7 @@ class PlayerProfile(Profile["PlayerService"]):
 
         # The row went between the read and the write, so the parts read for it
         # are stale.
-        linked = await self.service.link_roblox(player, roblox_id=roblox_id)
+        linked = await self.service.update(player, roblox_id=roblox_id)
 
         if linked is None:
             self.invalidate_parts()
@@ -157,7 +164,7 @@ class PlayerProfile(Profile["PlayerService"]):
 
         # The row went between the read and the write, so the parts read for it
         # are stale.
-        unlinked = await self.service.unlink_roblox(player)
+        unlinked = await self.service.update(player, roblox_id=None)
 
         if unlinked is None:
             self.invalidate_parts()

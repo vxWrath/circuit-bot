@@ -195,6 +195,28 @@ class CooldownManager:
         spent = await interaction.client.cache.update("cooldown", self.id, key, cls=Cooldown, change=change)
         return spent is not None
 
+    async def refund(self, interaction: Interaction) -> None:
+        """Give back the token a spend took, so a rolled-back attempt can retry."""
+        await self.refund_token(interaction, await self.resolve_key(interaction))
+
+    async def refund_token(self, interaction: Interaction, key: str) -> bool:
+        """Give back one token atomically, doing nothing when the bucket is full."""
+
+        def change(bucket: Cooldown | None) -> tuple[Cooldown | None, int | None]:
+            if bucket is None:
+                return None, None
+
+            tokens = bucket.get_tokens()
+
+            if tokens >= bucket.limit:
+                return None, None
+
+            bucket.tokens = tokens + 1
+            return bucket, bucket.duration
+
+        refunded = await interaction.client.cache.update("cooldown", self.id, key, cls=Cooldown, change=change)
+        return refunded is not None
+
     def handler_for(self, interaction: Interaction) -> "InteractionCooldownHandler":
         return InteractionCooldownHandler(self, interaction)
 
@@ -214,6 +236,10 @@ class InteractionCooldownHandler:
             duration = int(duration.total_seconds())
 
         await self.cooldown_manager.spend(self.interaction, limit=limit, duration=duration)
+
+    async def refund(self) -> None:
+        """Give back the token a spend took, so a rolled-back attempt can retry."""
+        await self.cooldown_manager.refund(self.interaction)
 
 
 class InteractionCooldowns:

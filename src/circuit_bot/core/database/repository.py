@@ -2,7 +2,7 @@ import datetime
 import decimal
 import uuid
 from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import asyncpg
 import msgspec
@@ -102,6 +102,14 @@ class Repository[R: Row]:
 
     # -- conversion helpers --------------------------------------------
 
+    @overload
+    def from_record(self, record: asyncpg.Record) -> R:
+        ...
+        
+    @overload
+    def from_record(self, record: None) -> None:
+        ...
+        
     def from_record(self, record: asyncpg.Record | None) -> R | None:
         if record is None:
             return None
@@ -189,7 +197,7 @@ class Repository[R: Row]:
 
         return created
 
-    async def update(self, obj: R, **changes: Any) -> R | None:
+    async def update(self, obj: R, /, *, return_all: bool = False, **changes: Any) -> R | None:
         """Partial update - only touches the fields you pass, and only reads back those.
 
         A shape that declares an ``updated_at`` field has it written on every
@@ -221,9 +229,13 @@ class Repository[R: Row]:
         if "updated_at" in self.fields:
             # The database's clock owns the value, matching the conditional updates the teams queries write.
             pieces.append("updated_at = now()")
+            
+        if return_all:
+            returning = ["*"]
+        else:
+            returning = list(changes) + (["updated_at"] if "updated_at" in self.fields else [])
 
         set_clause = ", ".join(pieces)
-        returning = list(changes) + (["updated_at"] if "updated_at" in self.fields else [])
         query = f"UPDATE {self.table_name} SET {set_clause} WHERE {self.primary_key_name} = $1 RETURNING {', '.join(returning)}"
 
         async with self.database.acquire() as conn:
