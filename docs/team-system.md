@@ -11,7 +11,7 @@ In this pass:
 - An **approver** staff role in config, an `approver_only` check, and a new-teams channel
 - Migrations `0002_team_applications.sql`, `0003_teams.sql`, `0004_team_ownership.sql`, `0005_transaction_log.sql`, `0006_roster.sql` (the view), and `0007_offers.sql`, plus the `modules/teams` package (models, service, errors)
 - The `offers` table and its indexes; the offer, release, and demand commands land with the roster rules
-- The command flow: `/create team` (with autocomplete), `/pending teams`, `/approve team`, `/deny team`, `/promote`, `/demote`, `/deactivate team`
+- The command flow: `/create team` (with autocomplete), `/pending teams`, `/approve team`, `/deny team`, `/deactivate team`
 - Team lineage: the `previous_team_id` chain, gated on ownership or coaching history
 - A bot-managed Discord role and emoji per team (both created at approval) and an optional uploaded team logo
 
@@ -20,7 +20,7 @@ Deferred - each gets its own pass later:
 | Deferred | Why it waits |
 | --- | --- |
 | Roster rules (shared-player cap, Window 4 selections, the 8-player minimum) | Membership lives in the log from day one; the caps and locks need windows and ratings to gate on |
-| Offer, release, and demand commands | The `offers` table is in place; the commands need the roster rules and window locks |
+| Offer, release, demand, promote, and demote commands | The transaction commands land together: the `offers` table and the log actions are in place, and the commands need the roster rules and window locks |
 | Rating columns and the rating batch | Ratings are written by the window-close batch, not by team commands; the calibrated model ports as a `team_ratings` table with window snapshots |
 | Window admission timing (teams join between windows) | Needs the window/circuit entity first; admission is derived from the current window's pod membership, not a `teams.status` value |
 | Ownership transfer | Allowed until Window 3 closes per the docs - it closes the current `team_ownership` row and opens the next, no schema change, but it needs windows to gate on |
@@ -29,12 +29,11 @@ Deferred - each gets its own pass later:
 
 ## Remaining in this pass
 
-In build order - each command lands with the service methods it needs:
+In build order - each command lands with the service methods it needs.  `/promote` and `/demote` moved to the transactions pass: they write `transaction_log` rows like offers and releases, so they land with that pass.
 
-1. **`/promote <player>` and `/demote <player>`** - owner only, inferred from the invoker's current ownership. Service `promote` and `demote` log inserts. Command: ensure the target's `players` row.
-2. **`/deactivate team <name> [reason]`** - approver. Service `deactivate`: team `inactive`, application `released` (frees the name and owner slot), delete the role and emoji.
-3. **`TeamProfile` parts** - role and emoji fetch with self-heal unlink, `format_name`, and `format_mention` are in; the rest fills in as commands and embeds need them. Not blocking.
-4. **Real-DB migration test** - migrations 0002-0007 apply cleanly, and the register flow passes 12/12 checks against real Postgres (claim indexes, similarity rule, all lineage rules, roster view, update door). Promote, demote, and deactivate get exercised against the DB as their commands land.
+1. **`/deactivate team <name> [reason]`** - approver. Service `deactivate`: team `inactive`, application `released` (frees the name and owner slot), delete the role and emoji.
+2. **`TeamProfile` parts** - role and emoji fetch with self-heal unlink, `format_name`, and `format_mention` are in; the rest fills in as commands and embeds need them. Not blocking.
+3. **Real-DB migration test** - migrations 0002-0007 apply cleanly, and the register flow passes 12/12 checks against real Postgres (claim indexes, similarity rule, all lineage rules, roster view, update door). Deactivate gets exercised against the DB as its command lands.
 
 Done in this pass: schema and migrations 0002-0009, the models, errors and formatters (auto-registered), the approver and verified checks, the command stubs with their four entry points, the `color` column, the `/register team` flow (service `register_application`, `previous_teams_for`, `get_team`, `live_application_for`, `update_application`, plus the command body with the hex parser, request embed, and queue handle), the TeamProfile formatting parts (`role`, `emoji`, `format_name`, `format_mention`), `/pending teams` (service `pending()`, plus the approver-gated command with the queue embed - one field per request, jump links to the request messages, a clear-queue reply), `/approve team` (service `approve` with `find_application_by_name`, `ensure_role`, `ensure_emoji`, `fresh_logo_url`, `approve_write`, and cleanup; plus the command with autocomplete over pending names and backgrounded DM, request-embed update, and announcement), and `/deny team` (service `deny` - the conditional flip; plus the command with the reason DM and the same backgrounded request-embed update, shared as `_mark_decision`).
 
@@ -364,9 +363,9 @@ One flow, four names: `/register team` is the canonical one, and `/create team`,
 2. **`/pending teams`** - approver. Lists every pending request.
 3. **`/approve team <name>`** - approver. Fetches the request message, ensures the team's Discord role (with the requested color) and, if a logo was uploaded, the guild emoji from the message's attachment; then flips the application to `approved` and creates the team row and the owner's ownership row in one transaction; DMs the owner; updates the request embed in the pending-teams channel to show the decision, and posts an announcement to the new-teams channel - the public list of approved teams.
 4. **`/deny team <name> [reason]`** - approver. Flips to `denied`, DMs the owner with the reason, and updates the request embed to show the decision. The name and the owner slot are freed; the owner may re-submit. Nothing else was ever written for this request.
-5. **`/promote <player>`** - the owner only. The bot infers the team from the invoker's current ownership row - no team argument, an owner has exactly one. The command ensures the target's `players` row, then appends a `promote` log row (`to_team_id`, `role='coach'`, `actor` = the owner); the view adds the player if they were not already on the roster.
-6. **`/demote <player>`** - the owner only, same inference. Appends `demote` (`to_team_id`, `role=NULL`, `actor` = the owner); they stay on the roster, and the log still shows they once coached.
-7. **`/deactivate team <name> [reason]`** - approver. The team left: team `inactive` + `inactivated_at`, its application `released` - freeing the name and owner slot - and the Discord role and emoji are deleted as cleanup. The row, its ownership, its log, and its history stay. No reactivation - returning means a new team, linked by lineage.
+5. **`/deactivate team <name> [reason]`** - approver. The team left: team `inactive` + `inactivated_at`, its application `released` - freeing the name and owner slot - and the Discord role and emoji are deleted as cleanup. The row, its ownership, its log, and its history stay. No reactivation - returning means a new team, linked by lineage.
+
+`/promote <player>` and `/demote <player>` land with the transactions pass (see Deferred): owner only, the team inferred from the invoker's current ownership row, the command ensures the target's `players` row, then appends the log row (`to_team_id`, `role='coach'` on promote and `role=NULL` on demote, `actor` = the owner).
 
 Edge cases:
 
@@ -391,4 +390,4 @@ Edge cases:
 - **Ratings** - `team_ratings` (team, window, overall, offense, defense, confidence, snapshot data for overturns) written by the window-close batch once the model ports from `tools/`.
 - **Admission windows** - joining/leaving transitions that need the window entity to time them. "Admitted" means holding a pod membership for the current window: an active team with none is waiting for admission, and the membership row is the admission - no `teams.status` value for it. Hiatus differs: an intentionally pod-less team is a real state, so it joins `status` beside `active` and `inactive` when circuits land.
 - **Pod channels, hiatus, tournament fields** - columns and channels that need windows and ratings to mean anything.
-- **Offer, release, and demand commands** - the `offers` table and the log actions are in place; the commands need the roster rules and window locks.
+- **Offer, release, demand, promote, and demote commands** - the transaction commands. The `offers` table and the log actions are in place (promote and demote write `to_team_id` rows with `role='coach'` and `role=NULL`); the commands need the roster rules and window locks.
