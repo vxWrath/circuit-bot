@@ -19,12 +19,15 @@ from ...core import (
     Interaction,
     InteractionOptions,
     LayoutBuilder,
+    CheckFailure,
+    CheckType,
     approver_only,
     autocomplete,
     context,
     create_logged_task,
-    ensure_approver,
     get_logger,
+    is_approver,
+    is_developer,
     view_interaction_check,
 )
 from ...modules import ApplicationRow, PlayerService, TeamRow, TeamService
@@ -156,8 +159,10 @@ class DecisionCheck:
 
     @view_interaction_check
     async def approver_check(self, interaction: Interaction) -> bool:
-        ensure_approver(interaction)
-        return True
+        # Mirror of approver_only, run manually because buttons skip command checks.
+        if is_developer(interaction.user) or is_approver(interaction.guild, interaction.user):
+            return True
+        raise CheckFailure(CheckType.APPROVER)
 
 
 class ApproveTeamButton(DecisionCheck, BaseItem[ui.Button], template=r"team:approve:(\d+)"):

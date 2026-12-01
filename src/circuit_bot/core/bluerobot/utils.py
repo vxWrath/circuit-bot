@@ -19,10 +19,12 @@ __all__ = (
     "approver_only",
     "create_logged_task",
     "developer_only",
-    "ensure_approver",
     "guild_owner_only",
+    "is_approver",
     "is_developer",
+    "is_guild_owner",
     "is_managed_role",
+    "is_verified",
     "normalize",
     "verified_only",
 )
@@ -36,11 +38,6 @@ MINIMUM_PERMISSIONS = {
     )
     if status
 }
-
-
-def is_developer(bot: "CircuitBot", user: discord.User | discord.Member) -> bool:
-    """Whether *user* is one of the developer ids in ``config.toml``."""
-    return user.id in bot.config.league.developer_ids
 
 
 def is_managed_role(role: discord.Role) -> bool:
@@ -160,60 +157,73 @@ class context:
 
         return False
 
+def is_developer(user: discord.User | discord.Member) -> bool:
+    """Whether *user* is one of the developer ids in ``config.toml``."""
+    bot: "CircuitBot" = user._state._get_client() # type: ignore
+    return user.id in bot.config.league.developer_ids
 
 def developer_only():
     async def pred(interaction: Interaction) -> Literal[True]:
-        if is_developer(interaction.client, interaction.user):
+        if is_developer(interaction.user):
             return True
         raise CheckFailure(CheckType.DEVELOPER)
 
     return check(pred)
 
+def is_guild_owner(guild: discord.Guild | None, user: discord.User | discord.Member) -> bool:
+    if not guild:
+        return False
+
+    if user.id != guild.owner_id:
+        return False
+
+    return True
 
 def guild_owner_only():
     def pred(interaction: Interaction) -> Literal[True]:
-        if not interaction.guild:
-            raise CheckFailure(CheckType.GUILD_OWNER)
+        # Developers bypass the check, like every other staff check.
+        if is_developer(interaction.user) or is_guild_owner(interaction.guild, interaction.user):
+            return True
 
-        if interaction.user.id != interaction.guild.owner_id:
-            raise CheckFailure(CheckType.GUILD_OWNER)
+        raise CheckFailure(CheckType.GUILD_OWNER)
 
-        return True
+    return check(pred)
+
+def is_approver(guild: discord.Guild | None, user: discord.User | discord.Member) -> bool:
+    """Whether *user* holds the approver role."""
+    if not guild or not isinstance(user, discord.Member):
+        return False
+
+    bot: "CircuitBot" = user._state._get_client() # type: ignore
+    return user.get_role(bot.config.league.approver_role_id) is not None
+
+
+def approver_only():
+    def pred(interaction: Interaction) -> Literal[True]:
+        # Developers bypass the check, like every other staff check.
+        if is_developer(interaction.user) or is_approver(interaction.guild, interaction.user):
+            return True
+
+        raise CheckFailure(CheckType.APPROVER)
 
     return check(pred)
 
 
-def ensure_approver(interaction: Interaction) -> Literal[True]:
-    """The approver predicate, shared by the commands and the decision buttons."""
-    # Developers are individuals, not holders of the approver role, so the
-    # role check would wrongly refuse them.
-    if is_developer(interaction.client, interaction.user):
-        return True
+def is_verified(guild: discord.Guild | None, user: discord.User | discord.Member) -> bool:
+    """Whether *user* holds the verified role."""
+    if not guild or not isinstance(user, discord.Member):
+        return False
 
-    if not isinstance(interaction.user, discord.Member):
-        raise CheckFailure(CheckType.APPROVER)
-
-    if interaction.user.get_role(interaction.client.config.league.approver_role_id) is None:
-        raise CheckFailure(CheckType.APPROVER)
-
-    return True
-
-
-def approver_only():
-    return check(ensure_approver)
+    bot: "CircuitBot" = user._state._get_client() # type: ignore
+    return user.get_role(bot.config.league.verified_role_id) is not None
 
 
 def verified_only():
     def pred(interaction: Interaction) -> Literal[True]:
-        if is_developer(interaction.client, interaction.user):
+        # Developers bypass the check, like every other staff check.
+        if is_developer(interaction.user) or is_verified(interaction.guild, interaction.user):
             return True
 
-        if not isinstance(interaction.user, discord.Member):
-            raise CheckFailure(CheckType.VERIFIED)
-
-        if interaction.user.get_role(interaction.client.config.league.verified_role_id) is None:
-            raise CheckFailure(CheckType.VERIFIED)
-
-        return True
+        raise CheckFailure(CheckType.VERIFIED)
 
     return check(pred)

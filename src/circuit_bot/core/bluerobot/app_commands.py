@@ -59,7 +59,7 @@ class CheckFailure(app_commands.CheckFailure):
 # The reply for each check that can refuse a command before it runs.
 CHECK_FAILURE_MESSAGES = {
     CheckType.DEVELOPER: "This command can only be used by developers.",
-    CheckType.GUILD_OWNER: "This command can only be used by the guild owner.",
+    CheckType.GUILD_OWNER: "This command can only be used by the guild owner or developers.",
     CheckType.APPROVER: "This command can only be used by approvers.",
     CheckType.VERIFIED: "This command can only be used by verified members.",
 }
