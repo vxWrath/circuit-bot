@@ -49,7 +49,7 @@ Shared ruleset for every agent tool in this repo (Claude Code pulls it in via `@
 
 ## Stack
 
-Python 3.14 (uv). Bot: `discord` v2.x (the rewrite; the pyproject dep is `discord`, not `discord.py`). Data: asyncpg for PostgreSQL, redis-py async for Redis, msgspec + orjson for serialization, structlog for logging.
+Python 3.15 (uv). Bot: `discord` v2.x (the rewrite; the pyproject dep is `discord`, not `discord.py`). Data: asyncpg for PostgreSQL, redis-py async for Redis, msgspec + orjson for serialization, structlog for logging.
 
 ## Layout
 

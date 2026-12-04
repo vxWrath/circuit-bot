@@ -4,7 +4,7 @@
 #
 #   docker build --target prod -t circuit-bot .
 
-FROM python:3.14-slim AS base
+FROM python:3.15-slim AS base
 
 # Pinned to the uv that wrote uv.lock - bump the two together.
 COPY --from=ghcr.io/astral-sh/uv:0.12.19 /uv /uvx /bin/
@@ -34,7 +34,7 @@ COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-editable
 
-FROM python:3.14-slim AS prod
+FROM python:3.15-slim AS prod
 
 ENV PYTHONUNBUFFERED=1 \
     STAGE=prod \
