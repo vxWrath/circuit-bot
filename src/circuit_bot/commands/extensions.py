@@ -90,7 +90,7 @@ class Extensions(commands.Cog):
         self.bot.app_commands_cache = self.bot.fill_app_commands_cache(app_commands)
         self.bot.attach_cooldown_managers()
 
-        await interaction.success(f"{CommonEmojis.SUCCESS} **{text} (**`{len(app_commands)}`** commands)**")
+        await interaction.success(f"{CommonEmojis.SUCCESS} **{text} (`{len(app_commands)}` commands)**")
 
 
 async def setup(bot: CircuitBot):

@@ -397,8 +397,7 @@ class BaseModal(ABC, Modal):
         await self.handle_submit(interaction)
 
     @abstractmethod
-    async def handle_submit(self, interaction: Interaction) -> None:
-        ...
+    async def handle_submit(self, interaction: Interaction) -> None: ...
 
     async def on_error(self, interaction: Interaction, error: Exception) -> None:
         interaction.__class__ = Interaction

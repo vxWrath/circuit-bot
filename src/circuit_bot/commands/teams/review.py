@@ -1,7 +1,9 @@
-"""The approver-facing half of the team commands: the pending queue and its decisions."""
+"""The approver-facing half of the team commands: the pending queue and its decisions.
 
-import re
-from typing import Self
+The decision flow and the card's buttons live in the teams module's views.
+"""
+
+import asyncio
 
 import discord
 from discord import ui
@@ -9,8 +11,6 @@ from discord.app_commands import Choice, describe
 from discord.ext import commands
 
 from ...core import (
-    BaseItem,
-    BaseModal,
     CircuitBot,
     CircuitGroup,
     Color,
@@ -19,22 +19,10 @@ from ...core import (
     Interaction,
     InteractionOptions,
     LayoutBuilder,
-    CheckFailure,
-    CheckType,
     approver_only,
     autocomplete,
-    context,
-    create_logged_task,
-    get_logger,
-    is_approver,
-    is_developer,
-    view_interaction_check,
 )
-from ...modules import ApplicationRow, PlayerService, TeamRow, TeamService
-
-logger = get_logger("teams_review_commands")
-
-DECISION_HINT = "-# Use the buttons below to decide, or use /approve team or /deny team"
+from ...modules import ApplicationRow, TeamReviewFlow, TeamRow, TeamService
 
 
 async def pending_names_autocomplete(interaction: Interaction, current: str) -> list[Choice[str]]:
@@ -46,230 +34,8 @@ async def pending_names_autocomplete(interaction: Interaction, current: str) -> 
     return [Choice(name=a.name, value=a.name) for a in applications if current in a.name.lower()][:25]
 
 
-def request_layout(
-    application: ApplicationRow,
-    owner_snowflake: int,
-    previous: TeamRow | None,
-    logo_url: str | None,
-    *,
-    accent: Color | None = None,
-    decision_line: str | None = None,
-) -> discord.ui.LayoutView:
-    """The pending-teams queue card for *application*.
-
-    *decision_line* renders the decided state: the accent and the last
-    block follow it.  Without it the card shows the pending hint and the
-    decision buttons.
-    """
-    details = (
-        f"**Name:** `{application.name}`\n"
-        f"**Owner:** <@{owner_snowflake}> • `{owner_snowflake}`\n"
-        f"**Color:** `#{application.color:06X}`\n"
-        f"**Logo:** `{'see image on right' if logo_url is not None else 'no logo'}`\n"
-    )
-
-    if previous is not None:
-        details += f"**Previous team:** {previous.name}\n"
-
-    layout = LayoutBuilder().container(accent_color=accent or Color(application.color))
-    layout.text(f"## Application {application.id}")
-    layout.separator()
-
-    if logo_url is not None:
-        section = layout.section().text(details)
-        section.accessory(ui.Thumbnail(logo_url))
-        section.done()
-    else:
-        layout.text(details)
-
-    layout.separator()
-    layout.text(decision_line or DECISION_HINT)
-
-    if decision_line is None:
-        # A decided card drops the buttons, so a press on a stale copy of
-        # the pending card just hits an already-decided application.
-        layout.action_row().add(ApproveTeamButton(application.id)).add(DenyTeamButton(application.id)).done()
-
-    return layout.done()
-
-
-def decision_layout(
-    application: ApplicationRow,
-    approver_id: int,
-    *,
-    team: TeamRow | None = None,
-    reason: str | None = None,
-    emoji: discord.Emoji | None = None,
-) -> discord.ui.LayoutView:
-    """The approver's reply for a decision: the new team on approve, the reason on deny.
-
-    The title and the closing line echo the decided card: the application
-    id up top, the approver below.
-    """
-    if team is not None:
-        title = f"# Approved Application {application.id}"
-        accent = Color.brand_green()
-        details = (
-            f"**Name:** `{application.name}`\n"
-            f"**Team ID:** `{team.id}`\n"
-        )
-
-        if team.role_snowflake is not None:
-            details += f"**Role:** <@&{team.role_snowflake}>\n"
-
-        details += f"**Emoji:** {emoji if emoji is not None else '`no emoji`'}\n"
-        details += f"**Owner:** <@{application.owner}>\n"
-
-        line = f"{CommonEmojis.SUCCESS} Approved by <@{approver_id}> • `{approver_id}`"
-        logo_url = team.logo_url
-    else:
-        title = f"# Denied Application {application.id}"
-        accent = Color.brand_red()
-        details = (
-            f"**Name:** `{application.name}`\n"
-            f"**Owner:** <@{application.owner}>\n"
-            f"**Color:** `#{application.color:06X}`\n"
-        )
-
-        if reason:
-            details += f"**Reason:** {reason}\n"
-
-        line = f"{CommonEmojis.FAIL} Denied by <@{approver_id}> • `{approver_id}`"
-        logo_url = None
-
-    layout = LayoutBuilder().container(accent_color=accent)
-    layout.text(title)
-    layout.separator()
-
-    if logo_url is not None:
-        section = layout.section().text(details)
-        section.accessory(ui.Thumbnail(logo_url))
-        section.done()
-    else:
-        layout.text(details)
-
-    layout.separator()
-    layout.text(f"-# {line}")
-
-    return layout.done()
-
-
-class DecisionCheck:
-    """The approver check shared by the card's decision buttons."""
-
-    @view_interaction_check
-    async def approver_check(self, interaction: Interaction) -> bool:
-        # Mirror of approver_only, run manually because buttons skip command checks.
-        if is_developer(interaction.user) or is_approver(interaction.guild, interaction.user):
-            return True
-        raise CheckFailure(CheckType.APPROVER)
-
-
-class ApproveTeamButton(DecisionCheck, BaseItem[ui.Button], template=r"team:approve:(\d+)"):
-    """The card's approve button: run the approval and mark the card."""
-
-    def __init__(self, application_id: int):
-        button = ui.Button(
-            label="Approve",
-            style=discord.ButtonStyle.success,
-            custom_id=f"team:approve:{application_id}",
-        )
-        # Approval creates roles and emojis, so the reply is deferred.
-        super().__init__(button, options=InteractionOptions(defer=DeferOptions(defer=True, ephemeral=True)))
-        self.application_id = application_id
-
-    @classmethod
-    async def build(cls, interaction: Interaction, item: ui.Item, match: re.Match[str]) -> Self:
-        return cls(int(match.group(1)))
-
-    async def callback(self, interaction: Interaction) -> None:
-        review_cog = interaction.client.retrieve_cog(TeamReview)
-        application = await interaction.client.get_service(TeamService).find_application_by_id(self.application_id)
-
-        if application is None:
-            return await interaction.failure(f"{CommonEmojis.FAIL} **This application was already decided.**")
-
-        team = await review_cog.run_approval(application, interaction.user)
-
-        if team is None:
-            return await interaction.failure(
-                f"{CommonEmojis.FAIL} **`{application.name}` was already decided by another approver.**"
-            )
-
-        team_profile = interaction.client.get_service(TeamService).profile(team.id)
-        team_profile.set_part(TeamRow, team)
-        emoji = await team_profile.emoji()
-
-        await interaction.respond(
-            view=decision_layout(
-                application,
-                interaction.user.id,
-                team=team,
-                emoji=emoji,
-            ),
-            ephemeral=True,
-        )
-
-
-class DenyTeamButton(DecisionCheck, BaseItem[ui.Button], template=r"team:deny:(\d+)"):
-    """The card's deny button: ask for a reason, then run the denial."""
-
-    def __init__(self, application_id: int):
-        button = ui.Button(
-            label="Deny",
-            style=discord.ButtonStyle.danger,
-            custom_id=f"team:deny:{application_id}",
-        )
-        super().__init__(button, options=InteractionOptions(is_modal_response=True))
-        self.application_id = application_id
-
-    @classmethod
-    async def build(cls, interaction: Interaction, item: ui.Item, match: re.Match[str]) -> Self:
-        return cls(int(match.group(1)))
-
-    async def callback(self, interaction: Interaction) -> None:
-        await interaction.response.send_modal(DenyReasonModal(self.application_id))
-
-
-class DenyReasonModal(DecisionCheck, BaseModal, title="Deny application"):
-    modal_source = "team-denial"
-
-    reason = ui.TextInput(
-        label="Reason (optional)",
-        style=discord.TextStyle.paragraph,
-        required=False,
-        max_length=1000,
-        placeholder="Why the application is being denied",
-    )
-
-    def __init__(self, application_id: int):
-        super().__init__()
-        self.application_id = application_id
-
-    async def handle_submit(self, interaction: Interaction) -> None:
-        review_cog = interaction.client.retrieve_cog(TeamReview)
-        application = await interaction.client.get_service(TeamService).find_application_by_id(self.application_id)
-
-        if application is None:
-            return await interaction.failure(f"{CommonEmojis.FAIL} **This application was already decided.**")
-
-        reason = self.reason.value.strip() or None
-        decided = await review_cog.run_denial(application, interaction.user.display_name, reason)
-
-        if decided is None:
-            return await interaction.failure(
-                f"{CommonEmojis.FAIL} **`{application.name}` was already decided by another approver.**"
-            )
-
-        await interaction.respond(view=decision_layout(application, interaction.user.id, reason=reason), ephemeral=True)
-
-
 class TeamReview(commands.Cog):
-    """The approver's commands and the decision flow the card buttons share.
-
-    The flow lives here rather than as free functions so it reaches the bot
-    through ``self``, the way the commands do.
-    """
+    """The approver's commands - the decision flow lives in the teams module's views."""
 
     pending = CircuitGroup(name="pending", description="Pending things.", guild_only=True)
     approve = CircuitGroup(name="approve", description="Approve something.", guild_only=True)
@@ -277,192 +43,6 @@ class TeamReview(commands.Cog):
 
     def __init__(self, bot: CircuitBot):
         self.bot = bot
-
-    # -- the decision flow, shared by the commands and the card buttons -----
-
-    async def run_approval(
-        self, application: ApplicationRow, approver: discord.User | discord.Member
-    ) -> TeamRow | None:
-        """Approve *application* and launch the follow-ups.  ``None`` means a concurrent decision won.
-
-        The follow-ups run in the background, so a closed DM or a deleted
-        message can't undo the approval.
-        """
-        decided = await self.bot.get_service(TeamService).approve_application(application, approver.id)
-
-        if decided is None:
-            return None
-
-        team, application = decided
-
-        create_logged_task(self.announce(team, application), name=f"announce-team-{team.id}")
-        create_logged_task(self.dm_owner(team, application), name=f"dm-owner-{team.id}")
-        create_logged_task(
-            self.mark_decision(
-                application,
-                f"<@{application.approved_by}>",
-                decision="Approved",
-                footer_note=f"team #{team.id}",
-            ),
-            name=f"mark-request-{team.id}",
-        )
-
-        return team
-
-    async def run_denial(
-        self, application: ApplicationRow, approver: str, reason: str | None
-    ) -> ApplicationRow | None:
-        """Deny *application* and launch the follow-ups.  ``None`` means a concurrent decision won.
-
-        The follow-ups run in the background, so a closed DM or a deleted
-        message can't undo the denial.
-        """
-        decided = await self.bot.get_service(TeamService).deny_application(application)
-
-        if decided is None:
-            return None
-
-        create_logged_task(self.dm_denial(application, reason), name=f"dm-denial-{application.id}")
-        create_logged_task(
-            self.mark_decision(application, approver, decision="Denied"),
-            name=f"mark-denial-{application.id}",
-        )
-
-        return decided
-
-    async def announce(self, team: TeamRow, application: ApplicationRow) -> None:
-        """Post the approval announcement to the new-teams channel - the public record."""
-        channel = self.bot.get_channel(self.bot.config.league.new_teams_channel_id)
-
-        if not isinstance(channel, discord.TextChannel):
-            logger.warning(
-                "Could not announce team %d: channel %d not found",
-                team.id,
-                self.bot.config.league.new_teams_channel_id,
-            )
-            return
-
-        team_profile = self.bot.get_service(TeamService).profile(team.id)
-        team_profile.set_part(TeamRow, team)
-        emoji = await team_profile.emoji()
-
-        embed = discord.Embed(
-            title=f"{emoji} {team.name}" if emoji is not None else team.name,
-            description=(
-                f"**Owner:** <@{application.owner}>\n"
-                f"**Approved by:** <@{application.approved_by}>\n"
-                f"**Color:** `#{application.color:06X}`"
-            ),
-            color=Color(application.color),
-            timestamp=discord.utils.utcnow(),
-        )
-        embed.set_footer(text=f"Team #{team.id}")
-
-        if team.logo_url is not None:
-            embed.set_thumbnail(url=team.logo_url)
-
-        await channel.send(embed=embed)
-
-    async def dm_owner(self, team: TeamRow, application: ApplicationRow) -> None:
-        """DM the new owner with the decision and what they gained."""
-        owner = await self.bot.get_service(PlayerService).member(snowflake=application.owner)
-
-        if owner is None:
-            logger.warning("Could not DM owner %d of team %d: not in guild", application.owner, team.id)
-            return
-
-        description = f"**{team.name}** is now a league team!"
-
-        if team.role_snowflake is not None:
-            description += f"\nYour role: <@&{team.role_snowflake}>"
-
-        description += f"\nYour color: `#{application.color:06X}`"
-
-        embed = discord.Embed(
-            title="Application approved",
-            description=description,
-            color=Color.brand_green(),
-        )
-
-        await owner.send(embed=embed)
-
-    async def dm_denial(self, application: ApplicationRow, reason: str | None) -> None:
-        """DM the owner that their application was denied, with the reason."""
-        owner = await self.bot.get_service(PlayerService).member(snowflake=application.owner)
-
-        if owner is None:
-            logger.warning("Could not DM owner %d about denial: not in guild", application.owner)
-            return
-
-        description = f"**{application.name}** was denied."
-
-        if reason:
-            description += f"\n**Reason:** {reason}"
-
-        description += "\nYou can apply again with the same or a new name."
-
-        embed = discord.Embed(
-            title="Application denied",
-            description=description,
-            color=Color.brand_red(),
-        )
-
-        await owner.send(embed=embed)
-
-    async def mark_decision(
-        self, application: ApplicationRow, approver: str, *, decision: str, footer_note: str = ""
-    ) -> None:
-        """Update the request card in the pending-teams channel with the decision.
-
-        *decision* is "Approved" or "Denied".  The card is a layout, so it
-        is rebuilt from the application row with the decision accent and
-        line instead of being mutated in place.
-        """
-        if application.request_message_snowflake is None:
-            return
-
-        channel = self.bot.get_channel(self.bot.config.league.pending_teams_channel_id)
-
-        if not isinstance(channel, discord.TextChannel):
-            logger.warning(
-                "Could not update request card for application %d: channel %d not found",
-                application.id,
-                self.bot.config.league.pending_teams_channel_id,
-            )
-            return
-
-        async with context("while fetching the team request", application=application.id):
-            message = await channel.fetch_message(application.request_message_snowflake)
-
-        if decision == "Approved":
-            prefix, color = CommonEmojis.SUCCESS, Color.brand_green()
-        else:
-            prefix, color = CommonEmojis.FAIL, Color.brand_red()
-
-        line = f"{decision} by {approver}"
-
-        if footer_note:
-            line += f" • {footer_note}"
-
-        previous = (
-            await self.bot.get_service(TeamService).get_team(application.previous_team_id)
-            if application.previous_team_id is not None
-            else None
-        )
-
-        layout = request_layout(
-            application,
-            application.owner,
-            previous,
-            application.logo_url,
-            accent=color,
-            decision_line=f"-# {prefix} {line}",
-        )
-
-        async with context("while updating the team request", application=application.id):
-            await message.edit(view=layout)
-
-    # -- commands ------------------------------------------------------------
 
     @pending.command(
         name="teams",
@@ -476,57 +56,70 @@ class TeamReview(commands.Cog):
         applications = await team_service.pending_applications()
 
         if not applications:
-            return await interaction.failure(
-                f"{CommonEmojis.FAIL} **There are no pending team applications.**"
-            )
+            return await interaction.failure(f"{CommonEmojis.FAIL} **There are no pending team applications.**")
 
-        # One lookup per distinct predecessor, so a shared history costs nothing extra.
-        previous_teams: dict[int, TeamRow | None] = {}
+        # Walk each distinct predecessor's lineage in parallel, so the queue
+        # costs the longest chain instead of the sum of them.
+        predecessor_ids = {
+            application.previous_team_id
+            for application in applications[:10]
+            if application.previous_team_id is not None
+        }
 
-        for application in applications:
-            if application.previous_team_id is not None and application.previous_team_id not in previous_teams:
-                previous_teams[application.previous_team_id] = await team_service.get_team(application.previous_team_id)
+        lineages = await asyncio.gather(*(team_service.lineage(team_id) for team_id in predecessor_ids))
+        previous_teams: dict[int, list[TeamRow]] = dict(zip(predecessor_ids, lineages, strict=True))
 
-        await interaction.respond(embed=self.queue_embed(applications, previous_teams), ephemeral=True)
+        layout = LayoutBuilder().container(accent_color=Color.circuit_blue())
+        layout.text(f"## {len(applications)} Pending Team Application{'' if len(applications) == 1 else 's'}")
+        layout.separator()
 
-    def queue_embed(
-        self, applications: list[ApplicationRow], previous_teams: dict[int, TeamRow | None]
-    ) -> discord.Embed:
-        """The queue embed for /pending teams: every pending application in one view."""
-        embed = discord.Embed(
-            title=f"{len(applications)} pending team application{'' if len(applications) == 1 else 's'}",
-            color=Color.circuit_blue(),
-            timestamp=discord.utils.utcnow(),
-        )
+        # The oldest 10 come first; the channel itself holds the rest.
+        # Ten also fits every logo under Discord's 10-attachments-per-message cap.
+        files: list[discord.File] = []
+        shown = applications[:10]
 
-        # An embed holds at most 25 fields, so the oldest come first and the
-        # channel itself holds the rest.
-        for application in applications[:25]:
+        for i, application in enumerate(shown):
             value = (
-                f"<@{application.owner}>\n"
-                f"Color `#{application.color:06X}` • submitted "
-                f"{discord.utils.format_dt(application.created_at, 'R')}"
+                f"**Name:** `{application.name}`\n"
+                f"**Owner:** <@{application.owner}> • `{application.owner}`\n"
+                f"**Color:** `#{application.color:06X}`\n"
             )
+
+            if application.previous_team_id and (previous := previous_teams.get(application.previous_team_id)):
+                names = " -> ".join(f"`{team.name}`" for team in previous)
+                label = "Previous team" if len(previous) == 1 else "Previous teams"
+                value += f"**{label}:** {names}\n"
+
+            submitted = discord.utils.format_dt(application.created_at, style="R")
 
             if application.request_message_snowflake is not None:
                 url = (
                     f"https://discord.com/channels/{self.bot.config.guild_id}/"
                     f"{self.bot.config.league.pending_teams_channel_id}/{application.request_message_snowflake}"
                 )
-                value += f"\n[Request]({url})"
+                value += f"\n[Request]({url}) | {submitted}"
+            else:
+                value += f"\n{submitted}"
 
-            if application.previous_team_id is not None:
-                previous = previous_teams.get(application.previous_team_id)
+            app_profile = team_service.application_profile(application.id)
+            app_profile.set_part(ApplicationRow, application)
+            file = await app_profile.logo_file()
 
-                if previous is not None:
-                    value += f"\nContinuing **{previous.name}**"
+            if file is not None:
+                files.append(file)
+                section = layout.section().text(value)
+                section.accessory(ui.Thumbnail(file))
+                section.done()
+            else:
+                layout.text(value)
 
-            embed.add_field(name=application.name, value=value, inline=True)
+            if i < len(shown) - 1:
+                layout.separator()
 
-        if len(applications) > 25:
-            embed.set_footer(text=f"{len(applications) - 25} more pending in the pending-teams channel")
+        if len(applications) > 10:
+            layout.text(f"-# {len(applications) - 10} more pending in the pending-teams channel")
 
-        return embed
+        await interaction.respond(view=layout, files=files, ephemeral=True)
 
     @approve.command(
         name="team",
@@ -545,26 +138,7 @@ class TeamReview(commands.Cog):
         if application is None:
             return await interaction.failure(f"{CommonEmojis.FAIL} **No pending application named `{name}`.**")
 
-        team = await self.run_approval(application, interaction.user)
-
-        if team is None:
-            return await interaction.failure(
-                f"{CommonEmojis.FAIL} **`{application.name}` was already decided by another approver.**"
-            )
-
-        team_profile = self.bot.get_service(TeamService).profile(team.id)
-        team_profile.set_part(TeamRow, team)
-        emoji = await team_profile.emoji()
-
-        await interaction.respond(
-            view=decision_layout(
-                application,
-                interaction.user.id,
-                team=team,
-                emoji=emoji,
-            ),
-            ephemeral=True,
-        )
+        await self.bot.get_service(TeamReviewFlow).approve(interaction, application)
 
     @deny.command(
         name="team",
@@ -586,14 +160,7 @@ class TeamReview(commands.Cog):
         if application is None:
             return await interaction.failure(f"{CommonEmojis.FAIL} **No pending application named `{name}`.**")
 
-        decided = await self.run_denial(application, interaction.user.display_name, reason)
-
-        if decided is None:
-            return await interaction.failure(
-                f"{CommonEmojis.FAIL} **`{application.name}` was already decided by another approver.**"
-            )
-
-        await interaction.respond(view=decision_layout(application, interaction.user.id, reason=reason), ephemeral=True)
+        await self.bot.get_service(TeamReviewFlow).deny(interaction, application, reason)
 
 
 async def setup(bot: CircuitBot):

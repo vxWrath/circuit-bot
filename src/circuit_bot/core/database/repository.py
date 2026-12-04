@@ -103,13 +103,11 @@ class Repository[R: Row]:
     # -- conversion helpers --------------------------------------------
 
     @overload
-    def from_record(self, record: asyncpg.Record) -> R:
-        ...
-        
+    def from_record(self, record: asyncpg.Record) -> R: ...
+
     @overload
-    def from_record(self, record: None) -> None:
-        ...
-        
+    def from_record(self, record: None) -> None: ...
+
     def from_record(self, record: asyncpg.Record | None) -> R | None:
         if record is None:
             return None
@@ -229,7 +227,7 @@ class Repository[R: Row]:
         if "updated_at" in self.fields:
             # The database's clock owns the value, matching the conditional updates the teams queries write.
             pieces.append("updated_at = now()")
-            
+
         if return_all:
             returning = ["*"]
         else:

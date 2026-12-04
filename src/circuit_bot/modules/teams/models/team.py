@@ -32,7 +32,8 @@ class TeamRow(TeamTable):
 
     role_snowflake: int | None
     emoji_snowflake: int | None
-    logo_url: str | None
+    logo: bytes | None
+    logo_filename: str | None
     color: int | None
 
     status: str
@@ -56,7 +57,8 @@ class CreateTeam(TeamTable, kw_only=True):
     role_snowflake: int
 
     emoji_snowflake: int | None = None
-    logo_url: str | None = None
+    logo: bytes | None = None
+    logo_filename: str | None = None
     color: int | None = None
     previous_team_id: int | None = None
 

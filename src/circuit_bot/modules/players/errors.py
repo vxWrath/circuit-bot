@@ -5,11 +5,45 @@ from typing import TYPE_CHECKING, Any
 import asyncpg
 
 from ...core.bluerobot.formatter import ErrorFormatter, format_fail
+from ...core.exception import CircuitException
 
 if TYPE_CHECKING:
     from ...core.bluerobot import Interaction
 
-__all__ = ("PlayerUniqueViolationFormatter",)
+__all__ = (
+    "PlayerLinkError",
+    "PlayerUniqueViolationFormatter",
+    "RenameRolledBack",
+    "RobloxAccountTaken",
+    "UnknownRobloxUser",
+)
+
+
+class PlayerLinkError(CircuitException):
+    """A forced link the service refused, with the refusal as the message."""
+
+
+class UnknownRobloxUser(PlayerLinkError):
+    """The Roblox account the command named doesn't exist."""
+
+    def __init__(self, roblox_id: int) -> None:
+        super().__init__(f"No Roblox user exists with id `{roblox_id}`.")
+        self.roblox_id = roblox_id
+
+
+class RobloxAccountTaken(PlayerLinkError):
+    """The Roblox account is already linked to another player."""
+
+    def __init__(self, owner_snowflake: int) -> None:
+        super().__init__(f"The Roblox account is already linked to player `{owner_snowflake}`.")
+        self.owner_snowflake = owner_snowflake
+
+
+class RenameRolledBack(PlayerLinkError):
+    """The nickname write failed and the link was rolled back - the message is Discord's."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(str(error))
 
 
 class PlayerUniqueViolationFormatter(ErrorFormatter):

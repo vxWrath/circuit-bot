@@ -20,7 +20,7 @@ from .models import (
     RosterRow,
     TeamRow,
 )
-from .profile import TeamProfile
+from .profile import ApplicationProfile, TeamProfile
 
 if TYPE_CHECKING:
     from ...core.bluerobot import CircuitBot
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 __all__ = (
     "TeamService",
     "normalize_for_similarity",
+    "parse_hex_color",
     "similarity_length_bounds",
     "validate_team_color",
     "validate_team_name",
@@ -56,6 +57,16 @@ def validate_team_color(color: int) -> None:
     """Refuse a color Discord roles can't take - it becomes the team's role color at approval."""
     if not isinstance(color, int) or isinstance(color, bool) or not 0 <= color <= 0xFFFFFF:
         raise TeamError("Team colors must be a whole number between 0 and 16777215 (#FFFFFF).")
+
+
+def parse_hex_color(raw: str) -> int:
+    """*raw* as an RGB int - ``5865F2`` or ``#5865F2``.  Raises ``ValueError`` on garbage."""
+    parsed = int(raw.strip().lstrip("#"), 16)
+
+    if not 0 <= parsed <= 0xFFFFFF:
+        raise ValueError(f"{raw} is not a hex color.")
+
+    return parsed
 
 
 def normalize_for_similarity(name: str) -> str:
@@ -123,9 +134,31 @@ class TeamService(Service):
         """Open *team_id*'s profile, touching nothing until a part is asked for."""
         return TeamProfile(self, team_id)
 
+    def application_profile(self, application_id: int) -> ApplicationProfile:
+        """Open *application_id*'s profile, touching nothing until a part is asked for."""
+        return ApplicationProfile(self, application_id)
+
     async def get_team(self, team_id: int) -> TeamRow | None:
         """The team with *team_id*, or ``None`` if there's no such team."""
         return await self.team.get_by_pk(team_id)
+
+    async def lineage(self, start_id: int | None) -> list[TeamRow]:
+        """The predecessor chain behind *start_id*, oldest first, or ``[]``."""
+        chain: list[TeamRow] = []
+        seen: set[int] = set()
+
+        while start_id is not None:
+            team = await self.get_team(start_id)
+
+            if team is None or team.id in seen:  # guard a broken cycle in the data
+                break
+
+            seen.add(team.id)
+            chain.append(team)
+
+            start_id = team.previous_team_id
+
+        return list(reversed(chain))
 
     async def team_from_application(self, application_id: int) -> TeamRow | None:
         """The team approved from *application_id*, or ``None``."""
@@ -138,13 +171,16 @@ class TeamService(Service):
         name: str,
         owner: int,
         color: int,
+        logo: bytes | None = None,
+        logo_filename: str | None = None,
         previous_team_id: int | None = None,
     ) -> ApplicationRow:
         """Create *owner*'s pending application.
 
         The team, ownership, and log rows are all written at approval - a
         denied application leaves nothing behind.  ``color`` becomes the
-        team's role color at approval.
+        team's role color at approval.  The logo is stored as bytes, so
+        displays and the emoji never depend on a Discord URL.
         """
         name = validate_team_name(name)
         validate_team_color(color)
@@ -170,7 +206,14 @@ class TeamService(Service):
             applications = conn.get_repository(ApplicationRow)
 
             created = await create_application.insert(
-                CreateApplication(name=name, owner=owner, previous_team_id=previous_team_id, color=color)
+                CreateApplication(
+                    name=name,
+                    owner=owner,
+                    color=color,
+                    logo=logo,
+                    logo_filename=logo_filename,
+                    previous_team_id=previous_team_id,
+                )
             )
 
             row = await applications.get_by_pk(created.id)
@@ -210,30 +253,34 @@ class TeamService(Service):
         return rows[0] if rows else None
 
     async def find_application_by_id(self, application_id: int) -> ApplicationRow | None:
-        """The pending application with *application_id*, or ``None``.
+        """The application with *application_id*, whatever its status, or ``None``.
 
-        A stale button press on a decided card must read as "already
-        decided", so decided rows are filtered out here.
+        Callers that need "still pending" check the status themselves, so a
+        stale press can tell "gone" apart from "already decided".
         """
-        rows = await self.application.find_by(id=application_id, status="pending")
+        rows = await self.application.find_by(id=application_id)
 
         return rows[0] if rows else None
 
-    async def deny_application(self, application: ApplicationRow) -> ApplicationRow | None:
+    async def deny_application(self, application: ApplicationRow, approver_id: int) -> ApplicationRow | None:
         """Refuse *application*, freeing its name and owner slot for a resubmission.
 
         Conditional on the row still being ``pending`` - ``None`` means a
-        concurrent approve won.
+        concurrent approve won.  *approver_id* is kept for the card's
+        decided line.
         """
         record = await self.bot.database.fetchrow(
-            "UPDATE team_applications SET status = 'denied', decided_at = now(), updated_at = now() "
+            "UPDATE team_applications SET status = 'denied', decided_at = now(), decided_by = $2, updated_at = now() "
             "WHERE id = $1 AND status = 'pending' RETURNING *",
             application.id,
+            approver_id,
         )
 
         return self.application.from_record(record)
 
-    async def approve_application(self, application: ApplicationRow, approver_id: int) -> tuple[TeamRow, ApplicationRow] | None:
+    async def approve_application(
+        self, application: ApplicationRow, approver_id: int
+    ) -> tuple[TeamRow, ApplicationRow] | None:
         """Approve *application*: ensure its Discord role and emoji, then bring the team into existence."""
         if application.status != "pending":
             raise TeamError("That application is no longer pending.")
@@ -247,9 +294,7 @@ class TeamService(Service):
         emoji: discord.Emoji | None = None
 
         try:
-            logo_url = await self.fetch_logo_from_message(application) or application.logo_url
-
-            if logo_url is not None:
+            if application.logo is not None:
                 emoji_name = emoji_name_for(application.name, application.id)
 
                 async with context(
@@ -257,13 +302,9 @@ class TeamService(Service):
                     team=application.name,
                     emoji=emoji_name,
                 ):
-                    async with self.bot.session.get(logo_url) as response:
-                        response.raise_for_status()
-                        image = await response.read()
+                    emoji = await guild.create_custom_emoji(name=emoji_name, image=application.logo)
 
-                    emoji = await guild.create_custom_emoji(name=emoji_name, image=image)
-
-            decided = await self.approve_write(application, role, emoji, logo_url, approver_id)
+            decided = await self.approve_write(application, role, emoji, approver_id)
         except Exception:
             await self.cleanup_created(role, emoji)
             raise
@@ -273,39 +314,11 @@ class TeamService(Service):
 
         return decided
 
-    async def fetch_logo_from_message(self, application: ApplicationRow) -> str | None:
-        """The request message's first attachment URL, refetched so the signature is fresh.
-
-        ``None`` when there is no message, it is gone, or it has no
-        attachment - approval then proceeds without a logo.
-        """
-        if application.request_message_snowflake is None:
-            return None
-
-        channel = self.bot.get_channel(self.bot.config.league.pending_teams_channel_id)
-
-        if not isinstance(channel, discord.TextChannel):
-            logger.warning(
-                "Could not fetch request message for application %d: channel %d not found",
-                application.id,
-                self.bot.config.league.pending_teams_channel_id,
-            )
-            return None
-
-        try:
-            message = await channel.fetch_message(application.request_message_snowflake)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
-            logger.warning("Could not fetch request message for application %d: %s", application.id, e)
-            return None
-
-        return message.attachments[0].url if message.attachments else None
-
     async def approve_write(
         self,
         application: ApplicationRow,
         role: discord.Role,
         emoji: discord.Emoji | None,
-        logo_url: str | None,
         approver_id: int,
     ) -> tuple[TeamRow, ApplicationRow] | None:
         """The database side of an approval: flip the application, then create the team and its ownership.
@@ -313,11 +326,11 @@ class TeamService(Service):
         All three writes share one transaction, and the flip is conditional
         on the application still being ``pending`` - ``None`` means a
         concurrent decision won.  The updated application comes back, since
-        its ``approved_by`` is what the follow-ups display.
+        its ``decided_by`` is what the follow-ups display.
         """
         async with self.bot.database.transaction() as conn:
             record = await conn.fetchrow(
-                "UPDATE team_applications SET status = 'approved', decided_at = now(), approved_by = $2, updated_at = now() "
+                "UPDATE team_applications SET status = 'approved', decided_at = now(), decided_by = $2, updated_at = now() "
                 "WHERE id = $1 AND status = 'pending' RETURNING *",
                 application.id,
                 approver_id,
@@ -338,7 +351,8 @@ class TeamService(Service):
                     application_id=application.id,
                     role_snowflake=role.id,
                     emoji_snowflake=emoji.id if emoji is not None else None,
-                    logo_url=logo_url,
+                    logo=application.logo,
+                    logo_filename=application.logo_filename,
                     color=application.color,
                     previous_team_id=application.previous_team_id,
                 )
@@ -460,9 +474,9 @@ class TeamService(Service):
     async def update_application(self, application: ApplicationRow, **fields: Any) -> ApplicationRow | None:
         """Partially update *application*'s row, or return ``None`` if the row is gone.
 
-        The one update door into applications: ``logo_url`` and
-        ``request_message_snowflake`` come through it, so commands stay on
-        the service instead of reaching into its repository.
+        The one update door into applications: ``request_message_snowflake``
+        comes through it, so commands stay on the service instead of
+        reaching into its repository.
         """
         return await self.application.update(application, **fields)
 

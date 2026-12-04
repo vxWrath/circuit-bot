@@ -8,6 +8,7 @@ from ...core.logging import get_logger
 from ...core.roblox import RobloxError, RobloxUser
 from ...core.service import Service
 from . import roblox
+from .errors import RenameRolledBack, RobloxAccountTaken, UnknownRobloxUser
 from .models import CreatePlayer, PlayerRow
 from .profile import PlayerProfile
 
@@ -185,6 +186,44 @@ class PlayerService(Service):
         )
         await roblox.send_log(self.bot, member.guild, embed)
         return True
+
+    async def force_link(self, member: discord.Member, roblox_id: int) -> tuple[RobloxUser, int | None]:
+        """Link *member* to *roblox_id* for a command, refusing a bad account and rolling back a failed rename.
+
+        Returns the Roblox profile the reply and the embed need, and the id
+        the link replaced.  Refusals raise the ``PlayerLinkError`` family;
+        a rename failure undoes the link first, so the member never keeps
+        a link they didn't see applied.
+        """
+        rblx = await self.roblox_user(roblox_id=roblox_id)
+
+        if rblx is None:
+            raise UnknownRobloxUser(roblox_id)
+
+        existing = await self.profile_from_roblox_id(roblox_id)
+
+        if existing is not None and existing.snowflake != member.id:
+            raise RobloxAccountTaken(existing.snowflake)
+
+        profile = self.profile(member)
+        player = await profile.ensure_player()
+        previous_roblox_id = player.roblox_id
+
+        await profile.link_roblox(roblox_id)
+
+        # The rename is part of the link: a Discord failure rolls the link
+        # back, so the member never keeps a link they didn't see applied.
+        try:
+            await profile.set_nickname_from_roblox()
+        except discord.HTTPException as e:
+            if previous_roblox_id is None:
+                await profile.unlink_roblox()
+            else:
+                await profile.link_roblox(previous_roblox_id)
+
+            raise RenameRolledBack(e) from e
+
+        return rblx, previous_roblox_id
 
     async def all_players(self) -> list[PlayerRow]:
         """Every player row in one read - the startup sweep builds its marker map from this."""

@@ -320,12 +320,10 @@ class CircuitBot(commands.Bot):
             raise ServiceNotFound(cls) from None
 
     @overload
-    def retrieve_cog[C: commands.Cog](self, cog: type[C]) -> C:
-        ...
+    def retrieve_cog[C: commands.Cog](self, cog: type[C]) -> C: ...
 
     @overload
-    def retrieve_cog(self, cog: str) -> Any:
-        ...
+    def retrieve_cog(self, cog: str) -> Any: ...
 
     def retrieve_cog(self, cog: type[commands.Cog] | str) -> Any:
         if isinstance(cog, type):

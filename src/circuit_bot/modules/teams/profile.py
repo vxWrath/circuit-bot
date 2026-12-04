@@ -1,3 +1,5 @@
+import io
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import discord
@@ -5,12 +7,75 @@ import discord
 from ...core.database import RecordNotFoundError
 from ...core.profile import Profile
 from .errors import TeamWithoutRole
-from .models import TeamRow
+from .models import ApplicationRow, TeamRow
 
 if TYPE_CHECKING:
     from .service import TeamService
 
-__all__ = ("TeamProfile",)
+__all__ = ("ApplicationProfile", "TeamProfile")
+
+
+class ApplicationProfile(Profile["TeamService"]):
+    """One application, filled in on demand.
+
+    Seeded with the row its caller just read, so asking for it again costs
+    nothing.  The team, logo, and lineage parts follow the application.
+    """
+
+    def __init__(self, service: "TeamService", application_id: int) -> None:
+        super().__init__(service=service)
+
+        self.application_id = application_id
+
+    async def application(self) -> ApplicationRow | None:
+        """The application's row, or ``None`` if there's no such application."""
+        return await self.ensure_part(ApplicationRow, self.service.find_application_by_id, self.application_id)
+
+    async def team(self) -> TeamRow | None:
+        """The team approved from this application, or ``None``."""
+        application = await self.application()
+
+        if application is None:
+            return None
+
+        return await self.ensure_part(TeamRow, self.service.team_from_application, application.id)
+
+    async def team_profile(self) -> TeamProfile | None:
+        """The approved team's profile, seeded with its row, or ``None``."""
+        team = await self.team()
+
+        if team is None:
+            return None
+
+        profile = self.service.profile(team.id)
+        profile.set_part(TeamRow, team)
+
+        return profile
+
+    async def logo_file(self, *, stem: str = "logo") -> discord.File | None:
+        """The application's stored logo as a File ready to attach, or ``None``."""
+        application = await self.application()
+
+        if application is None:
+            return None
+
+        async def bytes_to_file(b: bytes | None) -> discord.File | None:
+            if not b:
+                return None
+
+            suffix = Path(application.logo_filename).suffix if application.logo_filename else ""
+            return discord.File(io.BytesIO(b), filename=f"{stem}-{application.id}{suffix}")
+
+        return await self.ensure_part(discord.File, bytes_to_file, application.logo)
+
+    async def lineage(self) -> list[TeamRow]:
+        """The predecessor chain behind this application, oldest first, or ``[]``."""
+        application = await self.application()
+
+        if application is None:
+            return []
+
+        return await self.service.lineage(application.previous_team_id)
 
 
 class TeamProfile(Profile["TeamService"]):

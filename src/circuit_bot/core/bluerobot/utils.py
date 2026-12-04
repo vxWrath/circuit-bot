@@ -1,5 +1,3 @@
-import asyncio
-from collections.abc import Awaitable
 from types import TracebackType
 from typing import TYPE_CHECKING, Literal
 from unicodedata import normalize as unicode_normalize
@@ -15,9 +13,8 @@ if TYPE_CHECKING:
 
 __all__ = (
     "MINIMUM_PERMISSIONS",
-    "context",
     "approver_only",
-    "create_logged_task",
+    "context",
     "developer_only",
     "guild_owner_only",
     "is_approver",
@@ -88,33 +85,6 @@ def normalize(text: str | None) -> str:
     return unicode_normalize("NFKD", text).encode("ascii", "ignore").decode("utf-8")
 
 
-def create_logged_task[T](
-    coro: Awaitable[T], *, name: str | None = None, suppress_cancelled: bool = False
-) -> asyncio.Task[T]:
-    """Start *coro* as a task that logs its own failure.
-
-    An unawaited task's exception is dropped after asyncio's one warning, so
-    a fire-and-forget follow-up would fail silently.  The exception is
-    re-raised too, so callers that do await see it as normal.  Deliberate
-    cancels are the expected end of many jobs, so *suppress_cancelled* keeps
-    them out of the logs.
-    """
-    name = name or getattr(coro, "__name__", repr(coro))
-
-    async def wrapper() -> T:
-        try:
-            return await coro
-        except asyncio.CancelledError:
-            if not suppress_cancelled:
-                logger.warning("Task '%s' was cancelled", name)
-            raise
-        except Exception as e:
-            logger.error("Task '%s' raised an exception", name, exc_info=e)
-            raise
-
-    return asyncio.create_task(wrapper(), name=name)
-
-
 class context:
     """Name the operation a block is running, so any exception it raises
     carries that context to whoever handles it.
@@ -127,9 +97,7 @@ class context:
     or reply should carry.
     """
 
-    def __init__(
-        self, action: str, *, suppress: tuple[type[Exception], ...] = (), **details: object
-    ) -> None:
+    def __init__(self, action: str, *, suppress: tuple[type[Exception], ...] = (), **details: object) -> None:
         if details:
             action += " (" + ", ".join(f"{key}={value}" for key, value in details.items()) + ")"
 
@@ -157,10 +125,12 @@ class context:
 
         return False
 
+
 def is_developer(user: discord.User | discord.Member) -> bool:
     """Whether *user* is one of the developer ids in ``config.toml``."""
-    bot: "CircuitBot" = user._state._get_client() # type: ignore
+    bot: "CircuitBot" = user._state._get_client()  # type: ignore
     return user.id in bot.config.league.developer_ids
+
 
 def developer_only():
     async def pred(interaction: Interaction) -> Literal[True]:
@@ -170,6 +140,7 @@ def developer_only():
 
     return check(pred)
 
+
 def is_guild_owner(guild: discord.Guild | None, user: discord.User | discord.Member) -> bool:
     if not guild:
         return False
@@ -178,6 +149,7 @@ def is_guild_owner(guild: discord.Guild | None, user: discord.User | discord.Mem
         return False
 
     return True
+
 
 def guild_owner_only():
     def pred(interaction: Interaction) -> Literal[True]:
@@ -189,12 +161,13 @@ def guild_owner_only():
 
     return check(pred)
 
+
 def is_approver(guild: discord.Guild | None, user: discord.User | discord.Member) -> bool:
     """Whether *user* holds the approver role."""
     if not guild or not isinstance(user, discord.Member):
         return False
 
-    bot: "CircuitBot" = user._state._get_client() # type: ignore
+    bot: "CircuitBot" = user._state._get_client()  # type: ignore
     return user.get_role(bot.config.league.approver_role_id) is not None
 
 
@@ -214,7 +187,7 @@ def is_verified(guild: discord.Guild | None, user: discord.User | discord.Member
     if not guild or not isinstance(user, discord.Member):
         return False
 
-    bot: "CircuitBot" = user._state._get_client() # type: ignore
+    bot: "CircuitBot" = user._state._get_client()  # type: ignore
     return user.get_role(bot.config.league.verified_role_id) is not None
 
 

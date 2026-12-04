@@ -29,13 +29,14 @@ class ApplicationRow(ApplicationTable):
     owner: int
     previous_team_id: int | None
 
-    logo_url: str | None
+    logo: bytes | None
+    logo_filename: str | None
     color: int
     request_message_snowflake: int | None
 
     status: Literal["pending", "approved", "denied", "released"]
     decided_at: datetime.datetime | None
-    approved_by: int | None
+    decided_by: int | None
 
     created_at: datetime.datetime
     updated_at: datetime.datetime
@@ -51,6 +52,8 @@ class CreateApplication(ApplicationTable, kw_only=True):
     name: str
     owner: int
     color: int
+    logo: bytes | None = None
+    logo_filename: str | None = None
 
     previous_team_id: int | None = None
 

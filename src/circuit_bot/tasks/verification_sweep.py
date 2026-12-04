@@ -3,7 +3,7 @@
 import discord
 from discord.ext import commands
 
-from ..core import BloxlinkError, CircuitBot, create_logged_task, get_logger
+from ..core import BloxlinkError, CircuitBot, get_logger
 from ..modules import PlayerService
 
 logger = get_logger("verification_sweep")
@@ -26,7 +26,7 @@ class VerificationSweep(commands.Cog):
         full reconnect and would start a second sweep.  The task itself
         waits for the bot to be ready, then chunks the guild.
         """
-        create_logged_task(self.sweep(), name="verification-sweep")
+        logger.create_logged_task(self.sweep(), name="verification-sweep")
 
     async def sweep(self) -> None:
         """Chunk the guild, then ask Bloxlink about every unlinked, unchecked member."""
@@ -56,7 +56,8 @@ class VerificationSweep(commands.Cog):
         # members who were never linked.  The marker remembers which of those
         # were asked before, so an unverified member isn't re-asked every startup.
         unchecked = [
-            member for member in guild.members
+            member
+            for member in guild.members
             if not member.bot
             and (
                 member.id not in players

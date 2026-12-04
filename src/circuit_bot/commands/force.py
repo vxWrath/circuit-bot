@@ -13,12 +13,17 @@ from ..core import (
     Interaction,
     InteractionOptions,
     RobloxError,
-    create_logged_task,
     developer_only,
     get_logger,
     shared_cooldown,
 )
-from ..modules import PlayerService, roblox
+from ..modules import (
+    PlayerService,
+    RenameRolledBack,
+    RobloxAccountTaken,
+    UnknownRobloxUser,
+    roblox,
+)
 
 logger = get_logger("force")
 
@@ -48,7 +53,52 @@ class Force(commands.Cog):
     @developer_only()
     @shared_cooldown("roblox", limit=1, duration=timedelta(minutes=1))
     async def roblox_update(self, interaction: Interaction, member: discord.Member, roblox_id: int):
-        await self.link_roblox(interaction, member, roblox_id)
+        """Set a player's linked Roblox account."""
+        service = self.bot.get_service(PlayerService)
+        cooldowns = interaction.cooldowns
+
+        # The spend reserves the quota before the write, so a refusal after
+        # the Roblox call still consumes the shared slot.
+        await cooldowns.roblox.spend()
+
+        try:
+            rblx, previous_roblox_id = await service.force_link(member, roblox_id)
+        except UnknownRobloxUser:
+            return await interaction.failure(f"{CommonEmojis.FAIL} **No Roblox user exists with id `{roblox_id}`.**")
+        except RobloxAccountTaken as e:
+            owner = member.guild.get_member(e.owner_snowflake)
+            owner_text = owner.mention if owner is not None else f"`{e.owner_snowflake}`"
+
+            return await interaction.failure(
+                f"{CommonEmojis.FAIL} **Roblox account `{roblox_id}` is already linked to {owner_text}.**"
+            )
+        except RenameRolledBack as e:
+            # The link rolled back, so give the attempt back too.
+            await cooldowns.roblox.refund()
+
+            return await interaction.failure(
+                f"{CommonEmojis.FAIL} **I couldn't rename {member.mention}, so I reverted the link.** ({e})"
+            )
+
+        profile = service.profile(member)
+        headshot = await profile.roblox.get_headshot()
+        invoker = interaction.require_member()
+
+        embed = roblox.build_embed(
+            "Member Force-Linked",
+            member,
+            Color.brand_green(),
+            rblx,
+            roblox_id,
+            headshot,
+            previous_roblox_id=previous_roblox_id,
+            enforcer=invoker,
+        )
+        logger.create_logged_task(roblox.send_log(self.bot, member.guild, embed), name=f"link-log-{member.id}")
+
+        await interaction.success(
+            f"{CommonEmojis.SUCCESS} **Linked {member.mention} to `{rblx.username}` (`{roblox_id}`).**"
+        )
 
     @roblox_group.command(
         name="unlink",
@@ -107,7 +157,7 @@ class Force(commands.Cog):
             field_title="Removed Roblox",
             enforcer=invoker,
         )
-        create_logged_task(roblox.send_log(self.bot, member.guild, embed), name=f"link-log-{member.id}")
+        logger.create_logged_task(roblox.send_log(self.bot, member.guild, embed), name=f"link-log-{member.id}")
         await interaction.success(f"{CommonEmojis.SUCCESS} **Unlinked {member.mention} from `{previous_roblox_id}`.**")
 
     @bloxlink.command(
@@ -120,6 +170,8 @@ class Force(commands.Cog):
     @shared_cooldown("bloxlink", limit=1, duration=timedelta(minutes=1))
     @shared_cooldown("roblox", limit=1, duration=timedelta(minutes=1))
     async def bloxlink_update(self, interaction: Interaction, member: discord.Member):
+        """Update a player's linked account from Bloxlink's records."""
+        service = self.bot.get_service(PlayerService)
         cooldowns = interaction.cooldowns
 
         resolved = await self.bot.bloxlink.resolve_roblox_id(member.guild.id, member.id)
@@ -130,69 +182,31 @@ class Force(commands.Cog):
                 f"{CommonEmojis.FAIL} **{member.mention} isn't verified through Bloxlink.**"
             )
 
-        await self.link_roblox(interaction, member, resolved, bloxlink_spent=True)
-
-    async def link_roblox(
-        self,
-        interaction: Interaction,
-        member: discord.Member,
-        roblox_id: int,
-        *,
-        bloxlink_spent: bool = False,
-    ):
-        """Validate *roblox_id*, guard the unique link, write it for *member*,
-        and rename the member to Bloxlink's nickname format.
-        """
-        service = self.bot.get_service(PlayerService)
-        cooldowns = interaction.cooldowns
-
-        # Validate the account exists.  The embed needs the Roblox profile
-        # anyway, and refusing a deleted account before the write beats linking
-        # one.  The result is cached, so this is cheap.
-        rblx = await service.roblox_user(roblox_id=roblox_id)
+        # The spend reserves the quota before the write, so a refusal after
+        # the Roblox call still consumes the shared slot.
         await cooldowns.roblox.spend()
 
-        if rblx is None:
-            return await interaction.failure(f"{CommonEmojis.FAIL} **No Roblox user exists with id `{roblox_id}`.**")
-
-        # Refuse when another player already owns the account - the table's
-        # unique constraint would fail the write anyway, this just says so nicely.
-        existing = await service.profile_from_roblox_id(roblox_id)
-
-        if existing is not None and existing.snowflake != member.id:
-            owner = member.guild.get_member(existing.snowflake)
-            owner_text = owner.mention if owner is not None else f"`{existing.snowflake}`"
+        try:
+            rblx, previous_roblox_id = await service.force_link(member, resolved)
+        except UnknownRobloxUser:
+            return await interaction.failure(f"{CommonEmojis.FAIL} **No Roblox user exists with id `{resolved}`.**")
+        except RobloxAccountTaken as e:
+            owner = member.guild.get_member(e.owner_snowflake)
+            owner_text = owner.mention if owner is not None else f"`{e.owner_snowflake}`"
 
             return await interaction.failure(
-                f"{CommonEmojis.FAIL} **Roblox account `{roblox_id}` is already linked to {owner_text}.**"
+                f"{CommonEmojis.FAIL} **Roblox account `{resolved}` is already linked to {owner_text}.**"
             )
-
-        profile = service.profile(member)
-        player = await profile.ensure_player()
-        previous_roblox_id = player.roblox_id
-
-        await profile.link_roblox(roblox_id)
-
-        # The rename is part of the link: a Discord failure rolls the link
-        # back, so the member never keeps a link they didn't see applied.
-        try:
-            await profile.set_nickname_from_roblox()
-        except discord.HTTPException as e:
+        except RenameRolledBack as e:
             # The link rolled back, so give the attempts back too.
             await cooldowns.roblox.refund()
-
-            if bloxlink_spent:
-                await cooldowns.bloxlink.refund()
-
-            if previous_roblox_id is None:
-                await profile.unlink_roblox()
-            else:
-                await profile.link_roblox(previous_roblox_id)
+            await cooldowns.bloxlink.refund()
 
             return await interaction.failure(
                 f"{CommonEmojis.FAIL} **I couldn't rename {member.mention}, so I reverted the link.** ({e})"
             )
 
+        profile = service.profile(member)
         headshot = await profile.roblox.get_headshot()
         invoker = interaction.require_member()
 
@@ -201,15 +215,15 @@ class Force(commands.Cog):
             member,
             Color.brand_green(),
             rblx,
-            roblox_id,
+            resolved,
             headshot,
             previous_roblox_id=previous_roblox_id,
             enforcer=invoker,
         )
-        create_logged_task(roblox.send_log(self.bot, member.guild, embed), name=f"link-log-{member.id}")
+        logger.create_logged_task(roblox.send_log(self.bot, member.guild, embed), name=f"link-log-{member.id}")
 
         await interaction.success(
-            f"{CommonEmojis.SUCCESS} **Linked {member.mention} to `{rblx.username}` (`{roblox_id}`).**"
+            f"{CommonEmojis.SUCCESS} **Linked {member.mention} to `{rblx.username}` (`{resolved}`).**"
         )
 
 

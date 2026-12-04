@@ -3,7 +3,8 @@
 import asyncio
 import logging
 import sys
-from typing import Any
+from collections.abc import Awaitable
+from typing import Any, cast
 
 import structlog
 
@@ -33,6 +34,36 @@ def console_renderer() -> structlog.dev.ConsoleRenderer:
     renderer.columns = [by_key[""], by_key["timestamp"], by_key["level"], by_key["logger"], by_key["event"]]
 
     return renderer
+
+
+class LoggedTaskLogger(logging.Logger):
+    """A stdlib logger that can start tasks which report their own failure."""
+
+    def create_logged_task[T](
+        self, coro: Awaitable[T], *, name: str | None = None, suppress_cancelled: bool = False
+    ) -> asyncio.Task[T]:
+        """Start *coro* as a task that logs its own failure on this logger.
+
+        An unawaited task's exception is dropped after asyncio's one warning, so
+        a fire-and-forget follow-up would fail silently.  The exception is
+        re-raised too, so callers that do await see it as normal.  Deliberate
+        cancels are the expected end of many jobs, so *suppress_cancelled* keeps
+        them out of the logs.
+        """
+        name = name or getattr(coro, "__name__", repr(coro))
+
+        async def wrapper() -> T:
+            try:
+                return await coro
+            except asyncio.CancelledError:
+                if not suppress_cancelled:
+                    self.warning("Task '%s' was cancelled", name)
+                raise
+            except Exception as e:
+                self.error("Task '%s' raised an exception", name, exc_info=e)
+                raise
+
+        return asyncio.create_task(wrapper(), name=name)
 
 
 def configure_root_logger(*, force: bool = False) -> None:
@@ -74,6 +105,9 @@ def configure_root_logger(*, force: bool = False) -> None:
         wrapper_class=structlog.stdlib.BoundLogger,
         cache_logger_on_first_use=True,
     )
+
+    # structlog's LoggerFactory constructor resets the logger class, so this must come after configure.
+    logging.setLoggerClass(LoggedTaskLogger)
 
     # Bridge stdlib logging → structlog.
     formatter = structlog.stdlib.ProcessorFormatter(
@@ -163,7 +197,7 @@ def install_asyncio_exception_handler() -> None:
     installed_asyncio_handler = True
 
 
-def get_logger(name: str, *, level: int | None = logging.INFO) -> logging.Logger:
+def get_logger(name: str, *, level: int | None = logging.INFO) -> LoggedTaskLogger:
     """The logger for *name*, configuring the root logger the first time.
 
     What comes back is a stdlib logger, rendered by structlog's pipeline on the
@@ -182,4 +216,4 @@ def get_logger(name: str, *, level: int | None = logging.INFO) -> logging.Logger
         logger.setLevel(logging.NOTSET)
 
     logger.propagate = True
-    return logger
+    return cast(LoggedTaskLogger, logger)

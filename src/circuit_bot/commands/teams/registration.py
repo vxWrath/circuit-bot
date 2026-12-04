@@ -1,7 +1,5 @@
 """The member-facing half of the team commands: the one registration flow and its aliases."""
 
-from pathlib import Path
-
 import discord
 from discord import ui
 from discord.app_commands import Choice, describe, rename
@@ -17,19 +15,12 @@ from ...core import (
     InteractionOptions,
     LayoutBuilder,
     autocomplete,
-    create_logged_task,
     get_logger,
     verified_only,
 )
-from ...modules import ApplicationRow, PlayerService, TeamRow, TeamService
-from .review import request_layout
+from ...modules import ApplicationRow, PlayerService, TeamReviewFlow, TeamRow, TeamService, parse_hex_color
 
-logger = get_logger("teams_commands")
-
-
-def parse_hex_color(raw: str) -> int:
-    """*raw* as an RGB int - ``5865F2`` or ``#5865F2``.  Raises ``ValueError`` on garbage."""
-    return int(raw.strip().lstrip("#"), 16)
+logger = get_logger("teams_registration")
 
 
 async def previous_teams_autocomplete(interaction: Interaction, current: str) -> list[Choice[str]]:
@@ -100,13 +91,12 @@ class Teams(commands.Cog):
         try:
             color_value = parse_hex_color(color)
         except ValueError:
-            return await interaction.failure(
-                f"{CommonEmojis.FAIL} **`{color}` is not a hex color.**"
-            )
+            return await interaction.failure(f"{CommonEmojis.FAIL} **`{color}` is not a hex color.**")
 
-        if not 0 <= color_value <= 0xFFFFFF:
+        # 256 KB is Discord's emoji cap, and the logo becomes the team's emoji.
+        if logo is not None and logo.size > 256 * 1024:
             return await interaction.failure(
-                f"{CommonEmojis.FAIL} **`{color}` is not a proper hex color.**"
+                f"{CommonEmojis.FAIL} **Your logo is too large. Logos become an emoji, so keep it at 256 KB or smaller.**"
             )
 
         team_service = self.bot.get_service(TeamService)
@@ -130,27 +120,34 @@ class Teams(commands.Cog):
                 mention = await profile.format_mention()
                 return await interaction.failure(f"{CommonEmojis.FAIL} **You already own the {mention}.**")
 
-            return await interaction.failure(f"{CommonEmojis.FAIL} **You already own the `{existing.name}`.**")
+            return await interaction.failure(
+                f"{CommonEmojis.FAIL} **Your `{existing.name}` application was approved, but the team no longer exists.**"
+            )
 
         player_service = self.bot.get_service(PlayerService)
         profile = player_service.profile(member)
         await profile.ensure_player()
 
         application = await team_service.new_application(
-            name=name, owner=member.id, previous_team_id=previous_team, color=color_value
+            name=name,
+            owner=member.id,
+            previous_team_id=previous_team,
+            color=color_value,
+            logo=await logo.read() if logo is not None else None,
+            logo_filename=logo.filename if logo is not None else None,
         )
 
-        previous = (
-            await team_service.get_team(application.previous_team_id)
-            if application.previous_team_id is not None
-            else None
-        )
+        lineage = await team_service.lineage(application.previous_team_id)
+        previous = lineage[-1] if lineage else None
+
+        app_profile = team_service.application_profile(application.id)
+        app_profile.set_part(ApplicationRow, application)
 
         # The card and the logo are follow-ups: the application is already
         # written, so a Discord failure here must not read as a failed
         # registration.  The task logs its own failure.
-        create_logged_task(
-            self.post_request_card(application, member.id, previous, logo),
+        logger.create_logged_task(
+            self.bot.get_service(TeamReviewFlow).post_request_card(app_profile),
             name=f"request-card-{application.id}",
         )
 
@@ -184,44 +181,6 @@ class Teams(commands.Cog):
         )
 
         await interaction.respond(view=layout.done(), ephemeral=True)
-
-    async def post_request_card(
-        self,
-        application: ApplicationRow,
-        owner_snowflake: int,
-        previous: TeamRow | None,
-        logo: discord.Attachment | None,
-    ) -> None:
-        """Post *application*'s queue card and remember the message on the row.
-
-        Runs detached from the command, so a missing channel or a failed
-        send leaves the application without a queue handle instead of
-        failing the registration that already wrote it.
-        """
-        channel = self.bot.get_channel(self.bot.config.league.pending_teams_channel_id)
-
-        if not isinstance(channel, discord.TextChannel):
-            logger.warning(
-                "Could not post application %d: channel %d not found",
-                application.id,
-                self.bot.config.league.pending_teams_channel_id,
-            )
-            return
-
-        # A controlled filename, so a user-supplied name never leaks through.
-        file = await logo.to_file(filename=f"logo{Path(logo.filename).suffix}") if logo is not None else None
-        layout = request_layout(application, owner_snowflake, previous, logo.url if logo is not None else None)
-
-        if file is None:
-            request_message = await channel.send(view=layout)
-        else:
-            request_message = await channel.send(view=layout, file=file)
-
-        await self.bot.get_service(TeamService).update_application(
-            application,
-            request_message_snowflake=request_message.id,
-            logo_url=request_message.attachments[0].url if request_message.attachments else None,
-        )
 
 
 async def setup(bot: CircuitBot):
